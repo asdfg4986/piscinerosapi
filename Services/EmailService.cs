@@ -119,7 +119,66 @@ namespace PiscinerosAPI.Services
 
             emailMessage.Body = builder.ToMessageBody();
 
-            // Enviar el correo usando SMTP
+            await EnviarCorreoSmtpAsync(emailMessage);
+        }
+
+        public async Task EnviarCodigoRecuperacionAsync(string correoDestino, string codigo, int minutosExpiracion = 15)
+        {
+            if (string.IsNullOrWhiteSpace(correoDestino))
+            {
+                return;
+            }
+
+            var emailMessage = new MimeMessage();
+
+            var remitenteNombre = _configuration["Smtp:SenderName"] ?? "Piscineros";
+            var remitenteEmail = _configuration["Smtp:SenderEmail"] ?? "no-reply@piscineros.cl";
+            emailMessage.From.Add(new MailboxAddress(remitenteNombre, remitenteEmail));
+            emailMessage.To.Add(MailboxAddress.Parse(correoDestino));
+            emailMessage.Subject = "Código de recuperación de contraseña - Piscineros";
+
+            string logoUrl = _configuration["Piscineros:LogoUrl"] ?? "";
+            string logoHtml = !string.IsNullOrEmpty(logoUrl)
+                ? $"<img src=\"{logoUrl}\" alt=\"Piscineros Logo\" style=\"max-width: 200px; margin-bottom: 20px;\" /><br/>"
+                : "";
+            string codigoSeguro = WebUtility.HtmlEncode(codigo);
+
+            var frontendUrl = (_configuration["FrontendUrl"] ?? "http://localhost:4200").TrimEnd('/');
+            var resetUrl = $"{frontendUrl}/recuperar-contrasena?email={Uri.EscapeDataString(correoDestino)}&codigo={Uri.EscapeDataString(codigo)}";
+            var resetUrlSeguro = WebUtility.HtmlEncode(resetUrl);
+
+            var builder = new BodyBuilder
+            {
+                HtmlBody = $@"
+                    <div style='font-family: Arial, sans-serif; color: #333; max-width: 520px;'>
+                        {logoHtml}
+                        <h2>Recuperación de Contraseña</h2>
+                        <p>Recibimos una solicitud para restablecer la contraseña de tu cuenta en <strong>Piscineros</strong>.</p>
+                        <p>Puedes hacer clic en el siguiente botón para ir directamente a restablecer tu contraseña:</p>
+                        <div style='text-align: center; margin: 24px 0;'>
+                            <a href='{resetUrlSeguro}' style='background-color: #0d6efd; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: bold; display: inline-block;'>
+                                Restablecer Contraseña
+                            </a>
+                        </div>
+                        <p>O si prefieres, ingresa manualmente este código de verificación en la página:</p>
+                        <div style='background-color: #f4f6f8; border: 1px solid #d0d7de; border-radius: 6px; padding: 16px; text-align: center; margin: 20px 0;'>
+                            <span style='font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #0d6efd;'>{codigoSeguro}</span>
+                        </div>
+                        <p>Este código expirará en <strong>{minutosExpiracion} minutos</strong> y es de un solo uso.</p>
+                        <p style='font-size: 12px; color: #666; word-break: break-all;'>Si el botón no funciona, copia y pega este enlace en tu navegador:<br/>{resetUrlSeguro}</p>
+                        <hr/>
+                        <p style='font-size: 12px; color: #666;'>Si no solicitaste restablecer tu contraseña, puedes ignorar este correo de forma segura.</p>
+                    </div>
+                "
+            };
+
+            emailMessage.Body = builder.ToMessageBody();
+
+            await EnviarCorreoSmtpAsync(emailMessage);
+        }
+
+        private async Task EnviarCorreoSmtpAsync(MimeMessage emailMessage)
+        {
             var smtpHost = _configuration["Smtp:Host"];
             var smtpPortString = _configuration["Smtp:Port"];
             var smtpUser = _configuration["Smtp:User"];

@@ -13,6 +13,7 @@ namespace PiscinerosAPI.Models
         public DbSet<Cliente> Clientes { get; set; }
         public DbSet<Tecnico> Tecnicos { get; set; }
         public DbSet<Visita> Visitas { get; set; }
+        public DbSet<PasswordResetCode> PasswordResetCodes { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -22,6 +23,9 @@ namespace PiscinerosAPI.Models
                 .HasIndex(c => c.NumeroClienteLegacy)
                 .IsUnique()
                 .HasFilter("[NumeroClienteLegacy] IS NOT NULL");
+
+            modelBuilder.Entity<PasswordResetCode>()
+                .HasIndex(p => new { p.UserId, p.Used, p.ExpiresAtUtc });
         }
     }
 }

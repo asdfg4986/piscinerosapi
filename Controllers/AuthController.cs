@@ -1,10 +1,14 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text;
 using PiscinerosAPI.DTOs;
+using PiscinerosAPI.Models;
+using PiscinerosAPI.Services;
 using Microsoft.AspNetCore.RateLimiting;
 
 namespace PiscinerosAPI.Controllers
@@ -13,16 +17,25 @@ namespace PiscinerosAPI.Controllers
     [ApiController]
     public class AuthController : ControllerBase
     {
+        private const int CodigoExpiracionMinutos = 15;
+        private const int MaxIntentosCodigo = 5;
+
         private readonly UserManager<IdentityUser> _userManager;
         private readonly IConfiguration _configuration;
-        private readonly PiscinerosAPI.Models.ApplicationDbContext _context;
+        private readonly ApplicationDbContext _context;
+        private readonly IEmailService _emailService;
 
-        // Inyectamos el UserManager (para revisar la BD), la Configuración y el Contexto (para buscar al técnico)
-        public AuthController(UserManager<IdentityUser> userManager, IConfiguration configuration, PiscinerosAPI.Models.ApplicationDbContext context)
+        // Inyectamos el UserManager (para revisar la BD), la Configuración, el Contexto y el Servicio de Correo
+        public AuthController(
+            UserManager<IdentityUser> userManager,
+            IConfiguration configuration,
+            ApplicationDbContext context,
+            IEmailService emailService)
         {
             _userManager = userManager;
             _configuration = configuration;
             _context = context;
+            _emailService = emailService;
         }
 
         [EnableRateLimiting("login-policy")]
@@ -85,6 +98,146 @@ namespace PiscinerosAPI.Controllers
 
             // Si falla el correo o la contraseña, devolvemos un error 401 Unauthorized
             return Unauthorized(new { mensaje = "Correo o contraseña incorrectos." });
+        }
+
+        [EnableRateLimiting("forgot-password-policy")]
+        [HttpPost("forgot-password")]
+        public async Task<IActionResult> ForgotPassword([FromBody] ForgotPasswordDto model)
+        {
+            const string mensajeGenerico = "Si el correo está registrado, recibirás un código de verificación en los próximos minutos.";
+
+            var emailNormalizado = model.Email.Trim();
+            var user = await _userManager.FindByEmailAsync(emailNormalizado);
+
+            if (user == null || string.IsNullOrEmpty(user.Email))
+            {
+                return Ok(new { mensaje = mensajeGenerico });
+            }
+
+            // Si es técnico, verificamos que siga activo antes de permitir recuperación
+            var roles = await _userManager.GetRolesAsync(user);
+            if (roles.Contains("Tecnico"))
+            {
+                var tecnico = await _context.Tecnicos
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(t => t.IdentityUserId == user.Id);
+
+                if (tecnico == null || !tecnico.Activo)
+                {
+                    return Ok(new { mensaje = mensajeGenerico });
+                }
+            }
+
+            // Invalidar códigos anteriores no utilizados de este usuario
+            var codigosPrevios = await _context.PasswordResetCodes
+                .Where(c => c.UserId == user.Id && !c.Used)
+                .ToListAsync();
+
+            foreach (var previo in codigosPrevios)
+            {
+                previo.Used = true;
+            }
+
+            // Generar código criptográfico de 6 dígitos
+            var codigo = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
+
+            var registro = new PasswordResetCode
+            {
+                UserId = user.Id,
+                CodeHash = CalcularHashSha256(codigo),
+                ExpiresAtUtc = DateTime.UtcNow.AddMinutes(CodigoExpiracionMinutos),
+                Attempts = 0,
+                Used = false,
+                CreatedAtUtc = DateTime.UtcNow
+            };
+
+            _context.PasswordResetCodes.Add(registro);
+            await _context.SaveChangesAsync();
+
+            await _emailService.EnviarCodigoRecuperacionAsync(user.Email, codigo, CodigoExpiracionMinutos);
+
+            return Ok(new { mensaje = mensajeGenerico });
+        }
+
+        [EnableRateLimiting("reset-password-policy")]
+        [HttpPost("reset-password")]
+        public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordDto model)
+        {
+            const string mensajeInvalido = "El código es inválido o ha expirado.";
+
+            var emailNormalizado = model.Email.Trim();
+            var user = await _userManager.FindByEmailAsync(emailNormalizado);
+
+            if (user == null)
+            {
+                return BadRequest(new { mensaje = mensajeInvalido });
+            }
+
+            // Si es técnico, verificamos que siga activo
+            var roles = await _userManager.GetRolesAsync(user);
+            if (roles.Contains("Tecnico"))
+            {
+                var tecnico = await _context.Tecnicos
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(t => t.IdentityUserId == user.Id);
+
+                if (tecnico == null || !tecnico.Activo)
+                {
+                    return BadRequest(new { mensaje = mensajeInvalido });
+                }
+            }
+
+            var ahoraUtc = DateTime.UtcNow;
+            var registroCodigo = await _context.PasswordResetCodes
+                .Where(c => c.UserId == user.Id && !c.Used && c.ExpiresAtUtc > ahoraUtc)
+                .OrderByDescending(c => c.CreatedAtUtc)
+                .FirstOrDefaultAsync();
+
+            if (registroCodigo == null || registroCodigo.Attempts >= MaxIntentosCodigo)
+            {
+                return BadRequest(new { mensaje = mensajeInvalido });
+            }
+
+            var hashIngresado = CalcularHashSha256(model.Codigo.Trim());
+            var esValido = CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(registroCodigo.CodeHash),
+                Encoding.UTF8.GetBytes(hashIngresado));
+
+            if (!esValido)
+            {
+                registroCodigo.Attempts++;
+                if (registroCodigo.Attempts >= MaxIntentosCodigo)
+                {
+                    registroCodigo.Used = true;
+                }
+
+                await _context.SaveChangesAsync();
+                return BadRequest(new { mensaje = mensajeInvalido });
+            }
+
+            // Restablecer contraseña usando el flujo oficial de ASP.NET Core Identity
+            var identityToken = await _userManager.GeneratePasswordResetTokenAsync(user);
+            var resultado = await _userManager.ResetPasswordAsync(user, identityToken, model.NuevaPassword);
+
+            if (!resultado.Succeeded)
+            {
+                return BadRequest(new
+                {
+                    mensaje = "La nueva contraseña no cumple los requisitos mínimos (al menos 6 caracteres y un número).",
+                    errores = resultado.Errors.Select(e => e.Description)
+                });
+            }
+
+            registroCodigo.Used = true;
+            await _context.SaveChangesAsync();
+
+            return Ok(new { mensaje = "Tu contraseña ha sido restablecida correctamente." });
+        }
+
+        private static string CalcularHashSha256(string texto)
+        {
+            var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(texto));
+            return Convert.ToHexString(bytes);
         }
     }
 }
