@@ -55,18 +55,24 @@ namespace PiscinerosAPI.Controllers
                 var authClaims = new List<Claim>
                 {
                     new Claim(ClaimTypes.NameIdentifier, user.Id), // El ID interno del usuario
-                    new Claim(ClaimTypes.Email, user.Email),
+                    new Claim(ClaimTypes.Email, user.Email ?? string.Empty),
                     new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString()), // Un ID único para este token
                 };
 
-                // Si es un técnico, buscamos su ID en la tabla Tecnicos y lo agregamos
+                if (!string.IsNullOrEmpty(user.SecurityStamp))
+                {
+                    authClaims.Add(new Claim("SecurityStamp", user.SecurityStamp));
+                }
+
+                // Si es un técnico, verificamos que siga activo y agregamos su ID
                 if (userRoles.Contains("Tecnico"))
                 {
                     var tecnico = _context.Tecnicos.FirstOrDefault(t => t.IdentityUserId == user.Id);
-                    if (tecnico != null)
+                    if (tecnico == null || !tecnico.Activo)
                     {
-                        authClaims.Add(new Claim("TecnicoId", tecnico.Id.ToString()));
+                        return Unauthorized(new { mensaje = "Correo o contraseña incorrectos." });
                     }
+                    authClaims.Add(new Claim("TecnicoId", tecnico.Id.ToString()));
                 }
 
                 // Agregamos cada rol que tenga el usuario al Token
@@ -82,7 +88,7 @@ namespace PiscinerosAPI.Controllers
                 var token = new JwtSecurityToken(
                     issuer: _configuration["Jwt:Issuer"],
                     audience: _configuration["Jwt:Audience"],
-                    expires: DateTime.Now.AddHours(10), // El token durará 10 horas
+                    expires: DateTime.UtcNow.AddHours(10), // El token durará 10 horas (UTC)
                     claims: authClaims,
                     signingCredentials: new SigningCredentials(authSigningKey, SecurityAlgorithms.HmacSha256)
                 );

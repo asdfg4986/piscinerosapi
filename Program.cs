@@ -49,7 +49,9 @@ builder.Services.AddAuthentication(options =>
         ValidateIssuer = true,
         ValidateAudience = true,
         ValidateLifetime = true,
-        ValidateIssuerSigningKey = true,
+        ValidateIssuerSigningKey = true,
+        ValidAlgorithms = new[] { SecurityAlgorithms.HmacSha256 },
+        ClockSkew = TimeSpan.FromMinutes(1),
         ValidIssuer = builder.Configuration["Jwt:Issuer"],
         ValidAudience = builder.Configuration["Jwt:Audience"],
         IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(builder.Configuration["Jwt:Key"]))
@@ -60,7 +62,25 @@ builder.Services.AddAuthentication(options =>
     {
         OnTokenValidated = async context =>
         {
-            var dbContext = context.HttpContext.RequestServices.GetRequiredService<ApplicationDbContext>();
+            var dbContext = context.HttpContext.RequestServices.GetRequiredService<ApplicationDbContext>();
+            var userManager = context.HttpContext.RequestServices.GetRequiredService<UserManager<IdentityUser>>();
+
+            // Validar SecurityStamp para revocar tokens emitidos antes de un cambio de contraseña o credencial
+            var userId = context.Principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            var tokenSecurityStamp = context.Principal?.FindFirst("SecurityStamp")?.Value;
+
+            if (string.IsNullOrEmpty(userId) || string.IsNullOrEmpty(tokenSecurityStamp))
+            {
+                context.Fail("Token inválido o desactualizado.");
+                return;
+            }
+
+            var identityUser = await userManager.FindByIdAsync(userId);
+            if (identityUser == null || !string.Equals(identityUser.SecurityStamp, tokenSecurityStamp, StringComparison.Ordinal))
+            {
+                context.Fail("La sesión fue revocada por un cambio de credenciales.");
+                return;
+            }
 
             // Extraer el claim de TecnicoId
             var tecnicoIdClaim = context.Principal?.FindFirst("TecnicoId")?.Value;
