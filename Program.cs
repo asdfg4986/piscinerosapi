@@ -203,7 +203,33 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
-app.UseHttpsRedirection();
+if (!app.Environment.IsDevelopment())
+{
+    app.UseHsts();
+}
+
+app.UseHttpsRedirection();
+
+// Cabeceras HTTP de seguridad defensivas para respuestas de la API
+app.Use(async (context, next) =>
+{
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Referrer-Policy"] = "no-referrer";
+
+    // En desarrollo no bloqueamos la UI de Swagger con CSP estricto
+    if (!app.Environment.IsDevelopment() || !context.Request.Path.StartsWithSegments("/swagger"))
+    {
+        context.Response.Headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+    }
+
+    if (context.Request.Path.StartsWithSegments("/api/auth"))
+    {
+        context.Response.Headers["Cache-Control"] = "no-store";
+    }
+
+    await next();
+});
 
 // Asegurar que exista la carpeta wwwroot/fotos
 var fotosPath = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", "fotos");
