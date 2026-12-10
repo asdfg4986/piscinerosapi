@@ -33,6 +33,10 @@ namespace PiscinerosAPI.Controllers
             [FromQuery] DateTime? fechaInicio = null,
             [FromQuery] DateTime? fechaFin = null)
         {
+            // Limitar parámetros de paginación (defensa OWASP API4)
+            page = Math.Max(1, page);
+            pageSize = Math.Clamp(pageSize, 1, 100);
+
             var query = _context.Visitas.AsNoTracking();
 
             var isAdmin = User.IsInRole("Administrador");
@@ -195,23 +199,68 @@ namespace PiscinerosAPI.Controllers
         [HttpPost]
         public async Task<ActionResult<VisitaResponseDto>> PostVisita(VisitaRequestDto dto)
         {
+            var isAdmin = User.IsInRole("Administrador");
+            int tecnicoIdAsignado;
+
+            if (!dto.ClienteId.HasValue || dto.ClienteId.Value <= 0)
+            {
+                return BadRequest(new { mensaje = "Debe especificar un cliente válido." });
+            }
+
+            var cliente = await _context.Clientes.AsNoTracking().FirstOrDefaultAsync(c => c.Id == dto.ClienteId.Value);
+            if (cliente == null)
+            {
+                return NotFound(new { mensaje = "El cliente especificado no existe." });
+            }
+
+            if (isAdmin)
+            {
+                tecnicoIdAsignado = dto.TecnicoId ?? 0;
+            }
+            else
+            {
+                if (!cliente.Activo)
+                {
+                    return BadRequest(new { mensaje = "No se puede agendar una visita para un cliente inactivo." });
+                }
+
+                var userTecnicoIdClaim = User.FindFirst("TecnicoId")?.Value;
+                if (string.IsNullOrEmpty(userTecnicoIdClaim) || !int.TryParse(userTecnicoIdClaim, out tecnicoIdAsignado))
+                {
+                    return StatusCode(403, new { mensaje = "Token inválido para técnico." });
+                }
+
+                var tecnico = await _context.Tecnicos.AsNoTracking().FirstOrDefaultAsync(t => t.Id == tecnicoIdAsignado);
+                if (tecnico == null || !tecnico.Activo)
+                {
+                    return StatusCode(403, new { mensaje = "Técnico no autorizado." });
+                }
+
+                if (tecnico.EsExterno && cliente.TecnicoExternoId != tecnico.Id)
+                {
+                    return StatusCode(403, new { mensaje = "No tienes permiso para crear visitas para este cliente." });
+                }
+            }
+
+            // Bloquear SSRF y escalación: FotoUrl/FirmaClienteUrl solo se guardan vía endpoints /foto y /firma.
+            // Si crea un técnico, siempre se crea asignada a sí mismo en estado Programada con checklist vacío.
             var visita = new Visita
             {
-                ClienteId = dto.ClienteId ?? 0,
-                TecnicoId = dto.TecnicoId ?? 0,
+                ClienteId = dto.ClienteId.Value,
+                TecnicoId = tecnicoIdAsignado,
                 FechaVisita = dto.FechaVisita ?? DateTime.Now,
-                Estado = dto.Estado.HasValue ? (EstadoVisita)dto.Estado.Value : EstadoVisita.Programada,
+                Estado = isAdmin && dto.Estado.HasValue ? (EstadoVisita)dto.Estado.Value : EstadoVisita.Programada,
                 Observaciones = dto.Observaciones,
-                FotoUrl = dto.FotoUrl,
-                FirmaClienteUrl = dto.FirmaClienteUrl,
-                Cloro = dto.Cloro ?? false,
-                Ph = dto.Ph ?? false,
-                Retrolavado = dto.Retrolavado ?? false,
-                Canastillos = dto.Canastillos ?? false,
-                Aspirado = dto.Aspirado ?? false,
-                Cepillado = dto.Cepillado ?? false,
-                Llaves = dto.Llaves ?? false,
-                Llenando = dto.Llenando ?? false
+                FotoUrl = null,
+                FirmaClienteUrl = null,
+                Cloro = isAdmin && (dto.Cloro ?? false),
+                Ph = isAdmin && (dto.Ph ?? false),
+                Retrolavado = isAdmin && (dto.Retrolavado ?? false),
+                Canastillos = isAdmin && (dto.Canastillos ?? false),
+                Aspirado = isAdmin && (dto.Aspirado ?? false),
+                Cepillado = isAdmin && (dto.Cepillado ?? false),
+                Llaves = isAdmin && (dto.Llaves ?? false),
+                Llenando = isAdmin && (dto.Llenando ?? false)
             };
 
             _context.Visitas.Add(visita);
@@ -253,14 +302,7 @@ namespace PiscinerosAPI.Controllers
             }
             if (dto.Estado != null) visita.Estado = (EstadoVisita)dto.Estado.Value;
             if (dto.Observaciones != null) visita.Observaciones = dto.Observaciones;
-            if (!string.IsNullOrEmpty(dto.FotoUrl)) 
-            {
-                visita.FotoUrl = dto.FotoUrl;
-            }
-            if (!string.IsNullOrEmpty(dto.FirmaClienteUrl)) 
-            {
-                visita.FirmaClienteUrl = dto.FirmaClienteUrl;
-            }
+            // Bloquear SSRF: FotoUrl y FirmaClienteUrl solo se actualizan desde POST /{id}/foto y /{id}/firma
 
             if (dto.Cloro.HasValue) visita.Cloro = dto.Cloro.Value;
             if (dto.Ph.HasValue) visita.Ph = dto.Ph.Value;
@@ -339,13 +381,14 @@ namespace PiscinerosAPI.Controllers
                     v.Cepillado,
                     v.Llaves,
                     v.Llenando,
-                    Cliente = new
+                    Cliente = v.Cliente == null ? null : new
                     {
                         v.Cliente.Nombre,
                         v.Cliente.Direccion,
-                        v.Cliente.Comuna
+                        v.Cliente.Comuna,
+                        v.Cliente.Telefono
                     },
-                    Tecnico = new
+                    Tecnico = v.Tecnico == null ? null : new
                     {
                         v.Tecnico.Nombre
                     }
@@ -357,7 +400,7 @@ namespace PiscinerosAPI.Controllers
 
         // GET: api/Visitas/cliente/5
         [HttpGet("cliente/{clienteId}")]
-        public async Task<ActionResult<IEnumerable<Visita>>> GetVisitasPorCliente(int clienteId)
+        public async Task<ActionResult<IEnumerable<VisitaResponseDto>>> GetVisitasPorCliente(int clienteId)
         {
             var isAdmin = User.IsInRole("Administrador");
             if (!isAdmin)
@@ -381,15 +424,38 @@ namespace PiscinerosAPI.Controllers
                 }
             }
 
-            // Buscamos en la tabla Visitas todas las que coincidan con el ClienteId
+            // Proyectamos a DTO para evitar exponer datos internos del técnico (IdentityUserId, RUT, MontoPorVisita)
             var visitas = await _context.Visitas
-                                        .AsNoTracking()
-                                        .Include (v => v.Tecnico)
-                                        .Where(v => v.ClienteId == clienteId)
-                                        .OrderByDescending(v => v.FechaVisita) // Ordenamos para que la más reciente salga primero
-                                        .ToListAsync();
+                .AsNoTracking()
+                .Include(v => v.Tecnico)
+                .Where(v => v.ClienteId == clienteId)
+                .OrderByDescending(v => v.FechaVisita)
+                .Select(v => new VisitaResponseDto
+                {
+                    Id = v.Id,
+                    ClienteId = v.ClienteId,
+                    TecnicoId = v.TecnicoId,
+                    Tecnico = v.Tecnico == null ? null : new TecnicoDto
+                    {
+                        Id = v.Tecnico.Id,
+                        Nombre = v.Tecnico.Nombre
+                    },
+                    FechaVisita = v.FechaVisita,
+                    Estado = (int)v.Estado,
+                    Observaciones = v.Observaciones,
+                    FotoUrl = v.FotoUrl,
+                    FirmaClienteUrl = v.FirmaClienteUrl,
+                    Cloro = v.Cloro,
+                    Ph = v.Ph,
+                    Retrolavado = v.Retrolavado,
+                    Canastillos = v.Canastillos,
+                    Aspirado = v.Aspirado,
+                    Cepillado = v.Cepillado,
+                    Llaves = v.Llaves,
+                    Llenando = v.Llenando
+                })
+                .ToListAsync();
 
-            // Aunque no tenga visitas, devolvemos un 200 OK con una lista vacía.
             return Ok(visitas);
         }
 
@@ -429,8 +495,8 @@ namespace PiscinerosAPI.Controllers
             }
             catch (Exception ex)
             {
-                // Devolvemos el error real para poder diagnosticarlo en el frontend
-                return StatusCode(500, new { mensaje = "Error interno del servidor", detalle = ex.Message });
+                Console.WriteLine($"Error al subir foto de visita {id}: {ex.Message}");
+                return StatusCode(500, new { mensaje = "Error interno del servidor al procesar la foto." });
             }
         }
 
@@ -470,7 +536,8 @@ namespace PiscinerosAPI.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { mensaje = "Error interno del servidor", detalle = ex.Message });
+                Console.WriteLine($"Error al subir firma de visita {id}: {ex.Message}");
+                return StatusCode(500, new { mensaje = "Error interno del servidor al procesar la firma." });
             }
         }
 

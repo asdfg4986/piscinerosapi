@@ -49,7 +49,9 @@ builder.Services.AddAuthentication(options =>
         ValidateIssuer = true,
         ValidateAudience = true,
         ValidateLifetime = true,
-        ValidateIssuerSigningKey = true,
+        ValidateIssuerSigningKey = true,
+        ValidAlgorithms = new[] { SecurityAlgorithms.HmacSha256 },
+        ClockSkew = TimeSpan.FromMinutes(1),
         ValidIssuer = builder.Configuration["Jwt:Issuer"],
         ValidAudience = builder.Configuration["Jwt:Audience"],
         IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(builder.Configuration["Jwt:Key"]))
@@ -60,7 +62,25 @@ builder.Services.AddAuthentication(options =>
     {
         OnTokenValidated = async context =>
         {
-            var dbContext = context.HttpContext.RequestServices.GetRequiredService<ApplicationDbContext>();
+            var dbContext = context.HttpContext.RequestServices.GetRequiredService<ApplicationDbContext>();
+            var userManager = context.HttpContext.RequestServices.GetRequiredService<UserManager<IdentityUser>>();
+
+            // Validar SecurityStamp para revocar tokens emitidos antes de un cambio de contraseña o credencial
+            var userId = context.Principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            var tokenSecurityStamp = context.Principal?.FindFirst("SecurityStamp")?.Value;
+
+            if (string.IsNullOrEmpty(userId) || string.IsNullOrEmpty(tokenSecurityStamp))
+            {
+                context.Fail("Token inválido o desactualizado.");
+                return;
+            }
+
+            var identityUser = await userManager.FindByIdAsync(userId);
+            if (identityUser == null || !string.Equals(identityUser.SecurityStamp, tokenSecurityStamp, StringComparison.Ordinal))
+            {
+                context.Fail("La sesión fue revocada por un cambio de credenciales.");
+                return;
+            }
 
             // Extraer el claim de TecnicoId
             var tecnicoIdClaim = context.Principal?.FindFirst("TecnicoId")?.Value;
@@ -121,7 +141,21 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 // Configuración de Rate Limiting (Protección contra Fuerza Bruta)
 builder.Services.AddRateLimiter(options =>
 {
-    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+
+    // Defensa paraguas global (OWASP API4): máximo 100 peticiones por minuto por IP en toda la API
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
+    {
+        var clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: clientIp,
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 100,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            });
+    });
 
     // Política para Login: máximo 5 intentos por minuto por IP
     options.AddPolicy("login-policy", httpContext =>
@@ -203,7 +237,33 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
-app.UseHttpsRedirection();
+if (!app.Environment.IsDevelopment())
+{
+    app.UseHsts();
+}
+
+app.UseHttpsRedirection();
+
+// Cabeceras HTTP de seguridad defensivas para respuestas de la API
+app.Use(async (context, next) =>
+{
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Referrer-Policy"] = "no-referrer";
+
+    // En desarrollo no bloqueamos la UI de Swagger con CSP estricto
+    if (!app.Environment.IsDevelopment() || !context.Request.Path.StartsWithSegments("/swagger"))
+    {
+        context.Response.Headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+    }
+
+    if (context.Request.Path.StartsWithSegments("/api/auth"))
+    {
+        context.Response.Headers["Cache-Control"] = "no-store";
+    }
+
+    await next();
+});
 
 // Asegurar que exista la carpeta wwwroot/fotos
 var fotosPath = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", "fotos");
