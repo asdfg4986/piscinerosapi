@@ -1,3 +1,4 @@
+using Azure.Storage.Blobs;
 using MailKit.Net.Smtp;
 using MailKit.Security;
 using Microsoft.Extensions.Configuration;
@@ -88,8 +89,8 @@ namespace PiscinerosAPI.Services
                 </div>
             ";
 
-            // Descargar y adjuntar la foto si existe
-            if (!string.IsNullOrEmpty(visita.FotoUrl))
+            // Descargar y adjuntar la foto si existe y pertenece a nuestro Azure Blob Storage (defensa contra SSRF)
+            if (!string.IsNullOrEmpty(visita.FotoUrl) && EsUrlDeBlobPermitida(visita.FotoUrl))
             {
                 try
                 {
@@ -103,8 +104,8 @@ namespace PiscinerosAPI.Services
                 }
             }
 
-            // Descargar y adjuntar la firma si existe
-            if (!string.IsNullOrEmpty(visita.FirmaClienteUrl))
+            // Descargar y adjuntar la firma si existe y pertenece a nuestro Azure Blob Storage (defensa contra SSRF)
+            if (!string.IsNullOrEmpty(visita.FirmaClienteUrl) && EsUrlDeBlobPermitida(visita.FirmaClienteUrl))
             {
                 try
                 {
@@ -175,6 +176,30 @@ namespace PiscinerosAPI.Services
             emailMessage.Body = builder.ToMessageBody();
 
             await EnviarCorreoSmtpAsync(emailMessage);
+        }
+
+        private bool EsUrlDeBlobPermitida(string url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                return false;
+
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var connectionString = _configuration.GetConnectionString("AzureStorage");
+            if (string.IsNullOrWhiteSpace(connectionString))
+                return false;
+
+            try
+            {
+                var blobServiceClient = new BlobServiceClient(connectionString);
+                var hostPermitido = blobServiceClient.Uri.Host;
+                return string.Equals(uri.Host, hostPermitido, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private async Task EnviarCorreoSmtpAsync(MimeMessage emailMessage)

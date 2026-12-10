@@ -195,23 +195,68 @@ namespace PiscinerosAPI.Controllers
         [HttpPost]
         public async Task<ActionResult<VisitaResponseDto>> PostVisita(VisitaRequestDto dto)
         {
+            var isAdmin = User.IsInRole("Administrador");
+            int tecnicoIdAsignado;
+
+            if (!dto.ClienteId.HasValue || dto.ClienteId.Value <= 0)
+            {
+                return BadRequest(new { mensaje = "Debe especificar un cliente válido." });
+            }
+
+            var cliente = await _context.Clientes.AsNoTracking().FirstOrDefaultAsync(c => c.Id == dto.ClienteId.Value);
+            if (cliente == null)
+            {
+                return NotFound(new { mensaje = "El cliente especificado no existe." });
+            }
+
+            if (isAdmin)
+            {
+                tecnicoIdAsignado = dto.TecnicoId ?? 0;
+            }
+            else
+            {
+                if (!cliente.Activo)
+                {
+                    return BadRequest(new { mensaje = "No se puede agendar una visita para un cliente inactivo." });
+                }
+
+                var userTecnicoIdClaim = User.FindFirst("TecnicoId")?.Value;
+                if (string.IsNullOrEmpty(userTecnicoIdClaim) || !int.TryParse(userTecnicoIdClaim, out tecnicoIdAsignado))
+                {
+                    return StatusCode(403, new { mensaje = "Token inválido para técnico." });
+                }
+
+                var tecnico = await _context.Tecnicos.AsNoTracking().FirstOrDefaultAsync(t => t.Id == tecnicoIdAsignado);
+                if (tecnico == null || !tecnico.Activo)
+                {
+                    return StatusCode(403, new { mensaje = "Técnico no autorizado." });
+                }
+
+                if (tecnico.EsExterno && cliente.TecnicoExternoId != tecnico.Id)
+                {
+                    return StatusCode(403, new { mensaje = "No tienes permiso para crear visitas para este cliente." });
+                }
+            }
+
+            // Bloquear SSRF y escalación: FotoUrl/FirmaClienteUrl solo se guardan vía endpoints /foto y /firma.
+            // Si crea un técnico, siempre se crea asignada a sí mismo en estado Programada con checklist vacío.
             var visita = new Visita
             {
-                ClienteId = dto.ClienteId ?? 0,
-                TecnicoId = dto.TecnicoId ?? 0,
+                ClienteId = dto.ClienteId.Value,
+                TecnicoId = tecnicoIdAsignado,
                 FechaVisita = dto.FechaVisita ?? DateTime.Now,
-                Estado = dto.Estado.HasValue ? (EstadoVisita)dto.Estado.Value : EstadoVisita.Programada,
+                Estado = isAdmin && dto.Estado.HasValue ? (EstadoVisita)dto.Estado.Value : EstadoVisita.Programada,
                 Observaciones = dto.Observaciones,
-                FotoUrl = dto.FotoUrl,
-                FirmaClienteUrl = dto.FirmaClienteUrl,
-                Cloro = dto.Cloro ?? false,
-                Ph = dto.Ph ?? false,
-                Retrolavado = dto.Retrolavado ?? false,
-                Canastillos = dto.Canastillos ?? false,
-                Aspirado = dto.Aspirado ?? false,
-                Cepillado = dto.Cepillado ?? false,
-                Llaves = dto.Llaves ?? false,
-                Llenando = dto.Llenando ?? false
+                FotoUrl = null,
+                FirmaClienteUrl = null,
+                Cloro = isAdmin && (dto.Cloro ?? false),
+                Ph = isAdmin && (dto.Ph ?? false),
+                Retrolavado = isAdmin && (dto.Retrolavado ?? false),
+                Canastillos = isAdmin && (dto.Canastillos ?? false),
+                Aspirado = isAdmin && (dto.Aspirado ?? false),
+                Cepillado = isAdmin && (dto.Cepillado ?? false),
+                Llaves = isAdmin && (dto.Llaves ?? false),
+                Llenando = isAdmin && (dto.Llenando ?? false)
             };
 
             _context.Visitas.Add(visita);
@@ -253,14 +298,7 @@ namespace PiscinerosAPI.Controllers
             }
             if (dto.Estado != null) visita.Estado = (EstadoVisita)dto.Estado.Value;
             if (dto.Observaciones != null) visita.Observaciones = dto.Observaciones;
-            if (!string.IsNullOrEmpty(dto.FotoUrl)) 
-            {
-                visita.FotoUrl = dto.FotoUrl;
-            }
-            if (!string.IsNullOrEmpty(dto.FirmaClienteUrl)) 
-            {
-                visita.FirmaClienteUrl = dto.FirmaClienteUrl;
-            }
+            // Bloquear SSRF: FotoUrl y FirmaClienteUrl solo se actualizan desde POST /{id}/foto y /{id}/firma
 
             if (dto.Cloro.HasValue) visita.Cloro = dto.Cloro.Value;
             if (dto.Ph.HasValue) visita.Ph = dto.Ph.Value;
