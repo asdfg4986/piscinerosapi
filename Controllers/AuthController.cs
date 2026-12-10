@@ -19,6 +19,7 @@ namespace PiscinerosAPI.Controllers
     {
         private const int CodigoExpiracionMinutos = 15;
         private const int MaxIntentosCodigo = 5;
+        private const int CooldownReenvioSegundos = 60;
 
         private readonly UserManager<IdentityUser> _userManager;
         private readonly IConfiguration _configuration;
@@ -134,6 +135,17 @@ namespace PiscinerosAPI.Controllers
                 }
             }
 
+            // Cooldown por cuenta (evita email bombing contra una misma cuenta desde múltiples IPs)
+            var limiteCooldown = DateTime.UtcNow.AddSeconds(-CooldownReenvioSegundos);
+            var envioReciente = await _context.PasswordResetCodes
+                .AsNoTracking()
+                .AnyAsync(c => c.UserId == user.Id && c.CreatedAtUtc > limiteCooldown);
+
+            if (envioReciente)
+            {
+                return Ok(new { mensaje = mensajeGenerico });
+            }
+
             // Invalidar códigos anteriores no utilizados de este usuario
             var codigosPrevios = await _context.PasswordResetCodes
                 .Where(c => c.UserId == user.Id && !c.Used)
@@ -211,13 +223,13 @@ namespace PiscinerosAPI.Controllers
 
             if (!esValido)
             {
-                registroCodigo.Attempts++;
-                if (registroCodigo.Attempts >= MaxIntentosCodigo)
-                {
-                    registroCodigo.Used = true;
-                }
+                // Incremento atómico en SQL para evitar condiciones de carrera bajo peticiones simultáneas
+                await _context.PasswordResetCodes
+                    .Where(c => c.Id == registroCodigo.Id && !c.Used)
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(c => c.Attempts, c => c.Attempts + 1)
+                        .SetProperty(c => c.Used, c => c.Attempts + 1 >= MaxIntentosCodigo));
 
-                await _context.SaveChangesAsync();
                 return BadRequest(new { mensaje = mensajeInvalido });
             }
 

@@ -141,7 +141,21 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 // Configuración de Rate Limiting (Protección contra Fuerza Bruta)
 builder.Services.AddRateLimiter(options =>
 {
-    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+
+    // Defensa paraguas global (OWASP API4): máximo 100 peticiones por minuto por IP en toda la API
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
+    {
+        var clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: clientIp,
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 100,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            });
+    });
 
     // Política para Login: máximo 5 intentos por minuto por IP
     options.AddPolicy("login-policy", httpContext =>
