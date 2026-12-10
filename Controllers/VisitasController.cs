@@ -33,6 +33,10 @@ namespace PiscinerosAPI.Controllers
             [FromQuery] DateTime? fechaInicio = null,
             [FromQuery] DateTime? fechaFin = null)
         {
+            // Limitar parámetros de paginación (defensa OWASP API4)
+            page = Math.Max(1, page);
+            pageSize = Math.Clamp(pageSize, 1, 100);
+
             var query = _context.Visitas.AsNoTracking();
 
             var isAdmin = User.IsInRole("Administrador");
@@ -377,13 +381,14 @@ namespace PiscinerosAPI.Controllers
                     v.Cepillado,
                     v.Llaves,
                     v.Llenando,
-                    Cliente = new
+                    Cliente = v.Cliente == null ? null : new
                     {
                         v.Cliente.Nombre,
                         v.Cliente.Direccion,
-                        v.Cliente.Comuna
+                        v.Cliente.Comuna,
+                        v.Cliente.Telefono
                     },
-                    Tecnico = new
+                    Tecnico = v.Tecnico == null ? null : new
                     {
                         v.Tecnico.Nombre
                     }
@@ -395,7 +400,7 @@ namespace PiscinerosAPI.Controllers
 
         // GET: api/Visitas/cliente/5
         [HttpGet("cliente/{clienteId}")]
-        public async Task<ActionResult<IEnumerable<Visita>>> GetVisitasPorCliente(int clienteId)
+        public async Task<ActionResult<IEnumerable<VisitaResponseDto>>> GetVisitasPorCliente(int clienteId)
         {
             var isAdmin = User.IsInRole("Administrador");
             if (!isAdmin)
@@ -419,15 +424,38 @@ namespace PiscinerosAPI.Controllers
                 }
             }
 
-            // Buscamos en la tabla Visitas todas las que coincidan con el ClienteId
+            // Proyectamos a DTO para evitar exponer datos internos del técnico (IdentityUserId, RUT, MontoPorVisita)
             var visitas = await _context.Visitas
-                                        .AsNoTracking()
-                                        .Include (v => v.Tecnico)
-                                        .Where(v => v.ClienteId == clienteId)
-                                        .OrderByDescending(v => v.FechaVisita) // Ordenamos para que la más reciente salga primero
-                                        .ToListAsync();
+                .AsNoTracking()
+                .Include(v => v.Tecnico)
+                .Where(v => v.ClienteId == clienteId)
+                .OrderByDescending(v => v.FechaVisita)
+                .Select(v => new VisitaResponseDto
+                {
+                    Id = v.Id,
+                    ClienteId = v.ClienteId,
+                    TecnicoId = v.TecnicoId,
+                    Tecnico = v.Tecnico == null ? null : new TecnicoDto
+                    {
+                        Id = v.Tecnico.Id,
+                        Nombre = v.Tecnico.Nombre
+                    },
+                    FechaVisita = v.FechaVisita,
+                    Estado = (int)v.Estado,
+                    Observaciones = v.Observaciones,
+                    FotoUrl = v.FotoUrl,
+                    FirmaClienteUrl = v.FirmaClienteUrl,
+                    Cloro = v.Cloro,
+                    Ph = v.Ph,
+                    Retrolavado = v.Retrolavado,
+                    Canastillos = v.Canastillos,
+                    Aspirado = v.Aspirado,
+                    Cepillado = v.Cepillado,
+                    Llaves = v.Llaves,
+                    Llenando = v.Llenando
+                })
+                .ToListAsync();
 
-            // Aunque no tenga visitas, devolvemos un 200 OK con una lista vacía.
             return Ok(visitas);
         }
 
@@ -467,8 +495,8 @@ namespace PiscinerosAPI.Controllers
             }
             catch (Exception ex)
             {
-                // Devolvemos el error real para poder diagnosticarlo en el frontend
-                return StatusCode(500, new { mensaje = "Error interno del servidor", detalle = ex.Message });
+                Console.WriteLine($"Error al subir foto de visita {id}: {ex.Message}");
+                return StatusCode(500, new { mensaje = "Error interno del servidor al procesar la foto." });
             }
         }
 
@@ -508,7 +536,8 @@ namespace PiscinerosAPI.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { mensaje = "Error interno del servidor", detalle = ex.Message });
+                Console.WriteLine($"Error al subir firma de visita {id}: {ex.Message}");
+                return StatusCode(500, new { mensaje = "Error interno del servidor al procesar la firma." });
             }
         }
 
